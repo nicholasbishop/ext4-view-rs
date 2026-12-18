@@ -211,6 +211,31 @@ fn test_file_seek_past_end() {
     assert_eq!(file.read_bytes(&mut buf).unwrap(), 0);
 }
 
+/// Test seeking to the end of a file and very far past it.
+#[test]
+fn test_file_seek_far_past_end() {
+    let fs = load_ext2();
+    // Load a file that is larger than one block.
+    let mut file = fs.open("/big_file").unwrap();
+    let mut buf = [0; 4];
+
+    let len = file.metadata().len();
+    file.seek_to(len).unwrap();
+    assert_eq!(file.position(), len);
+    assert_eq!(file.read_bytes(&mut buf).unwrap(), 0);
+
+    // This would take a very long time if the seek advanced through
+    // every block up to `u64::MAX`.
+    file.seek_to(u64::MAX).unwrap();
+    assert_eq!(file.position(), u64::MAX);
+    assert_eq!(file.read_bytes(&mut buf).unwrap(), 0);
+
+    // Seeking back within the file still works.
+    file.seek_to(1024).unwrap();
+    assert_eq!(file.read_bytes(&mut buf).unwrap(), buf.len());
+    assert_eq!(u32::from_le_bytes(buf), 1);
+}
+
 /// Basic test of `std::io::Read` impl.
 #[cfg(feature = "std")]
 #[test]

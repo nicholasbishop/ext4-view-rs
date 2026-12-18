@@ -206,17 +206,33 @@ impl File {
     ///
     /// Seeking past the end of the file is allowed.
     pub fn seek_to(&mut self, position: u64) -> Result<(), Ext4Error> {
-        // Reset iteration.
-        self.file_blocks = FileBlocks::new(self.fs.clone(), &self.inode)?;
-        self.block_index = None;
+        // Create a new iterator, only update `self` if all fallible operations
+        // succeed, so that an error leaves the file's state unchanged.
+        let mut file_blocks = FileBlocks::new(self.fs.clone(), &self.inode)?;
 
         // Advance the block iterator by the number of whole blocks in
         // `position`.
-        let num_blocks = position / self.fs.0.superblock.block_size.to_nz_u64();
+        //
+        // If `position` is at or past the end of the file, reading
+        // returns zero bytes without using the iterator, so don't
+        // advance it. Otherwise seeking to the end of a file with a
+        // corrupt (very large) size, or far past the end of any file,
+        // would take a very long time.
+        let num_blocks = if position < self.inode.metadata.size_in_bytes {
+            position / self.fs.0.superblock.block_size.to_nz_u64()
+        } else {
+            0
+        };
         for _ in 0..num_blocks {
-            self.file_blocks.next();
+            match file_blocks.next() {
+                Some(Ok(_)) => {}
+                Some(Err(err)) => return Err(err),
+                None => break,
+            }
         }
 
+        self.file_blocks = file_blocks;
+        self.block_index = None;
         self.position = position;
 
         Ok(())
@@ -269,5 +285,56 @@ impl Seek for File {
         self.seek_to(pos)?;
 
         Ok(self.position)
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::error::CorruptKind;
+    use crate::test_util::load_compressed_filesystem;
+
+    /// Test that if an error occurs while `seek_to` is advancing the
+    /// block iterator, the error is returned and the file's state is
+    /// not changed.
+    #[test]
+    fn test_seek_to_block_iterator_error() {
+        let fs = load_compressed_filesystem("test_disk_ext2.bin.zst");
+        let path = Path::try_from("/big_file").unwrap();
+        let mut inode = fs.path_to_inode(path, FollowSymlinks::All).unwrap();
+
+        // The file uses a block map. The first 12 entries point directly
+        // to file data, and the next points to an indirect block. Make
+        // the latter invalid, so that the iterator yields 12 blocks and
+        // then fails.
+        let bad_block: u32 = 999_999_999;
+        inode.inline_data[12 * 4..13 * 4]
+            .copy_from_slice(&bad_block.to_le_bytes());
+
+        let mut file = File::open_inode(&fs, inode).unwrap();
+
+        // Read part of block 1. Each block starts with its own index.
+        let mut buf = [0; 4];
+        file.seek_to(1024).unwrap();
+        assert_eq!(file.read_bytes(&mut buf).unwrap(), 4);
+        assert_eq!(u32::from_le_bytes(buf), 1);
+
+        assert_eq!(
+            file.seek_to(13 * 1024).unwrap_err(),
+            CorruptKind::BlockRead {
+                block_index: bad_block.into(),
+                original_block_index: bad_block.into(),
+                offset_within_block: 0,
+                read_len: 1024,
+            }
+        );
+
+        // The position is unchanged, and reading continues from there
+        // through the rest of block 1 and into block 2.
+        assert_eq!(file.position(), 1028);
+        let mut rest = [0; 1020];
+        assert_eq!(file.read_bytes(&mut rest).unwrap(), 1020);
+        assert_eq!(file.read_bytes(&mut buf).unwrap(), 4);
+        assert_eq!(u32::from_le_bytes(buf), 2);
     }
 }
