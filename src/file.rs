@@ -212,9 +212,23 @@ impl File {
 
         // Advance the block iterator by the number of whole blocks in
         // `position`.
-        let num_blocks = position / self.fs.0.superblock.block_size.to_nz_u64();
+        //
+        // If `position` is at or past the end of the file, reading
+        // returns zero bytes without using the iterator, so don't
+        // advance it. Otherwise seeking to the end of a file with a
+        // corrupt (very large) size, or far past the end of any file,
+        // would take a very long time.
+        let num_blocks = if position < self.inode.metadata.size_in_bytes {
+            position / self.fs.0.superblock.block_size.to_nz_u64()
+        } else {
+            0
+        };
         for _ in 0..num_blocks {
-            self.file_blocks.next();
+            match self.file_blocks.next() {
+                Some(Ok(_)) => {}
+                Some(Err(err)) => return Err(err),
+                None => break,
+            }
         }
 
         self.position = position;
