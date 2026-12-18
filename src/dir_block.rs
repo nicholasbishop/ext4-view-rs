@@ -68,7 +68,7 @@ impl DirBlock<'_> {
         let actual_checksum = if block_type == DirBlockType::Leaf {
             self.calc_leaf_checksum(block)
         } else {
-            self.calc_internal_checksum(block, block_type)
+            self.calc_internal_checksum(block, block_type)?
         };
 
         if actual_checksum.finalize() == expected_checksum {
@@ -101,11 +101,15 @@ impl DirBlock<'_> {
     }
 
     /// Calculate the checksum of a non-leaf block.
+    ///
+    /// Returns `CorruptKind::HtreeInternalNodeCountTooLarge` if the
+    /// node's `count` field implies more entries than fit before the
+    /// tail entry.
     fn calc_internal_checksum(
         &self,
         block: &[u8],
         block_type: DirBlockType,
-    ) -> Checksum {
+    ) -> Result<Checksum, Ext4Error> {
         let tail_entry_size = 8;
 
         // OK to unwrap: minimum block size is 1024.
@@ -130,12 +134,24 @@ impl DirBlock<'_> {
             .checked_add(usize::from(count).checked_mul(8).unwrap())
             .unwrap();
 
+        // The entries must end before the tail entry.
+        if num_bytes > tail_entry_offset {
+            return Err(CorruptKind::HtreeInternalNodeCountTooLarge {
+                inode: self.dir_inode,
+                // OK to unwrap: `limit_offset` is at most 0x20 and
+                // `tail_entry_offset` is at least 1016.
+                num_bytes: tail_entry_offset.checked_sub(limit_offset).unwrap(),
+                count: usize::from(count),
+            }
+            .into());
+        }
+
         let mut checksum = self.checksum_base.clone();
         checksum.update(&block[..num_bytes]);
         checksum.update_u32_le(read_u32le(block, tail_entry_offset));
         checksum.update_u32_le(0);
 
-        checksum
+        Ok(checksum)
     }
 
     fn get_block_type(&self, block: &[u8]) -> DirBlockType {
@@ -157,5 +173,75 @@ impl DirBlock<'_> {
         } else {
             DirBlockType::Leaf
         }
+    }
+}
+
+#[cfg(feature = "std")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iters::file_blocks::FileBlocks;
+    use crate::test_util::load_test_disk1;
+    use crate::{FollowSymlinks, Path};
+
+    /// Test that an htree node whose `count` is too large for the block
+    /// produces an error rather than panicking.
+    #[test]
+    fn test_internal_checksum_count_too_large() {
+        let fs = load_test_disk1();
+        assert!(fs.has_metadata_checksums());
+
+        let inode = fs
+            .path_to_inode(Path::new("/big_dir"), FollowSymlinks::All)
+            .unwrap();
+        let block_index = FileBlocks::new(fs.clone(), &inode)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let dir_block = DirBlock {
+            fs: &fs,
+            block_index,
+            is_first: true,
+            dir_inode: inode.index,
+            has_htree: true,
+            checksum_base: inode.checksum_base.clone(),
+        };
+
+        // The root block is valid.
+        let mut block = vec![0; fs.0.superblock.block_size.to_usize()];
+        dir_block.read(&mut block).unwrap();
+        assert_eq!(dir_block.get_block_type(&block), DirBlockType::Root);
+        assert!(
+            dir_block
+                .calc_internal_checksum(&block, DirBlockType::Root)
+                .is_ok()
+        );
+
+        // Set the root node's `count` (at 0x22) to the maximum.
+        block[0x22..0x24].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            dir_block
+                .calc_internal_checksum(&block, DirBlockType::Root)
+                .unwrap_err(),
+            CorruptKind::HtreeInternalNodeCountTooLarge {
+                inode: inode.index,
+                num_bytes: block.len() - 8 - 0x20,
+                count: usize::from(u16::MAX),
+            }
+        );
+
+        // Same for a non-root internal node, `count` at 0xa.
+        block[0xa..0xc].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            dir_block
+                .calc_internal_checksum(&block, DirBlockType::Internal)
+                .unwrap_err(),
+            CorruptKind::HtreeInternalNodeCountTooLarge {
+                inode: inode.index,
+                num_bytes: block.len() - 8 - 0x8,
+                count: usize::from(u16::MAX),
+            }
+        );
     }
 }
