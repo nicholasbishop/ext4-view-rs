@@ -39,8 +39,11 @@ impl Superblock {
     /// Size (in bytes) of the superblock on disk.
     pub(crate) const SIZE_IN_BYTES_ON_DISK: usize = 1024;
 
+    const S_BLOCKS_COUNT_LO_OFFSET: usize = 0x4;
+    const S_BLOCKS_PER_GROUP_OFFSET: usize = 0x20;
     const S_FEATURE_RO_COMPAT_OFFSET: usize = 0x64;
     const S_DESC_SIZE_OFFSET: usize = 0xfe;
+    const S_BLOCKS_COUNT_HI_OFFSET: usize = 0x150;
 
     /// Construct `Superblock` from bytes.
     ///
@@ -52,10 +55,12 @@ impl Superblock {
         assert!(bytes.len() >= Self::SIZE_IN_BYTES_ON_DISK);
 
         // OK to unwrap: already checked the length.
-        let s_blocks_count_lo = read_u32le(bytes, 0x4);
+        let s_blocks_count_lo =
+            read_u32le(bytes, Self::S_BLOCKS_COUNT_LO_OFFSET);
         let s_first_data_block = read_u32le(bytes, 0x14);
         let s_log_block_size = read_u32le(bytes, 0x18);
-        let s_blocks_per_group = read_u32le(bytes, 0x20);
+        let s_blocks_per_group =
+            read_u32le(bytes, Self::S_BLOCKS_PER_GROUP_OFFSET);
         let s_inodes_per_group = read_u32le(bytes, 0x28);
         let s_magic = read_u16le(bytes, 0x38);
         let s_inode_size = read_u16le(bytes, 0x58);
@@ -74,7 +79,8 @@ impl Superblock {
             read_u32le(bytes, S_HASH_SEED_OFFSET + 12),
         ];
         let s_desc_size = read_u16le(bytes, Self::S_DESC_SIZE_OFFSET);
-        let s_blocks_count_hi = read_u32le(bytes, 0x150);
+        let s_blocks_count_hi =
+            read_u32le(bytes, Self::S_BLOCKS_COUNT_HI_OFFSET);
         let s_checksum_seed = read_u32le(bytes, 0x270);
         const S_CHECKSUM_OFFSET: usize = 0x3fc;
         let s_checksum = read_u32le(bytes, S_CHECKSUM_OFFSET);
@@ -429,16 +435,16 @@ mod tests {
         );
     }
 
-    /// Test that an invalid `s_desc_size` produces an error rather than
-    /// crashing.
+    /// Load the raw data of `test_disk1.bin.zst`, with checksums turned
+    /// off to make the filesystem easier to modify.
+    ///
+    /// Returns the data and the offset of the superblock within it.
     #[cfg(feature = "std")]
-    #[test]
-    fn test_invalid_s_desc_size() {
+    fn load_test_disk1_without_checksums() -> (Vec<u8>, usize) {
         let mut data =
             crate::test_util::load_compressed_data("test_disk1.bin.zst");
         let superblock_start = 1024;
 
-        // Turn off checksums to make the filesystem easier to modify.
         let mut s_feature_ro_compat = u32::from_le_bytes(
             data[superblock_start + Superblock::S_FEATURE_RO_COMPAT_OFFSET..]
                 [..4]
@@ -450,6 +456,16 @@ mod tests {
         data[superblock_start + Superblock::S_FEATURE_RO_COMPAT_OFFSET..][..4]
             .copy_from_slice(&s_feature_ro_compat.to_le_bytes());
 
+        (data, superblock_start)
+    }
+
+    /// Test that an invalid `s_desc_size` produces an error rather than
+    /// crashing.
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_invalid_s_desc_size() {
+        let (mut data, superblock_start) = load_test_disk1_without_checksums();
+
         // Set `s_desc_size`.
         data[superblock_start + Superblock::S_DESC_SIZE_OFFSET..][..2]
             .copy_from_slice(&1u16.to_le_bytes());
@@ -458,5 +474,29 @@ mod tests {
             crate::Ext4::load(Box::new(data)).unwrap_err(),
             CorruptKind::BlockGroupDescriptorSize
         );
+    }
+
+    /// Test that a huge number of block groups (`s_blocks_per_group` of 1 and
+    /// a huge block count) produces an error rather than crashing.
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_huge_num_block_groups() {
+        let (mut data, superblock_start) = load_test_disk1_without_checksums();
+
+        // Set `s_blocks_per_group` to 1 and the block count to the
+        // maximum that still gives a `num_block_groups` fitting in a
+        // `u32`.
+        data[superblock_start + Superblock::S_BLOCKS_PER_GROUP_OFFSET..][..4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        data[superblock_start + Superblock::S_BLOCKS_COUNT_LO_OFFSET..][..4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        data[superblock_start + Superblock::S_BLOCKS_COUNT_HI_OFFSET..][..4]
+            .copy_from_slice(&0u32.to_le_bytes());
+
+        // Reading the descriptors fails at the end of the data.
+        assert!(matches!(
+            crate::Ext4::load(Box::new(data)).unwrap_err(),
+            Ext4Error::Io(_)
+        ));
     }
 }
