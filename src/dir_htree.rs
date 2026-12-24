@@ -673,11 +673,13 @@ mod tests {
                     start_block: 2543,
                     num_blocks: 23,
                     block_within_file: 0,
+                    is_unwritten: false,
                 },
                 Extent {
                     start_block: 11,
                     num_blocks: 47,
                     block_within_file: 23,
+                    is_unwritten: false,
                 }
             ]
         );

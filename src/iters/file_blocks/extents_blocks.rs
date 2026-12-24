@@ -16,7 +16,8 @@ use crate::iters::extents::Extents;
 /// Iterator over blocks in a file that uses extents.
 ///
 /// The iterator produces absolute block indices. A block index of zero
-/// indicates a hole.
+/// indicates a hole. The blocks of an unwritten extent are also
+/// reported as holes, since they read as zeros.
 pub(super) struct ExtentsBlocks {
     /// Extent iterator.
     extents: Extents,
@@ -146,10 +147,14 @@ impl ExtentsBlocks {
             return Ok(None);
         }
 
-        let block = extent
-            .start_block
-            .checked_add(u64::from(self.block_within_extent))
-            .ok_or(CorruptKind::ExtentBlock(self.inode))?;
+        let block = if extent.is_unwritten {
+            0
+        } else {
+            extent
+                .start_block
+                .checked_add(u64::from(self.block_within_extent))
+                .ok_or(CorruptKind::ExtentBlock(self.inode))?
+        };
 
         // OK to unwrap: `block_within_extent` is less than `num_blocks`
         // (checked above) so adding `1` cannot fail.
@@ -190,6 +195,7 @@ impl_result_iter!(ExtentsBlocks, FsBlockIndex);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iters::extents::leaf_node_bytes;
     use crate::test_util::load_test_disk1;
     use crate::{FollowSymlinks, Path};
 
@@ -220,5 +226,78 @@ mod tests {
         ];
 
         assert_eq!(is_hole, expected_is_hole);
+    }
+
+    /// Load `/holes` and replace its extents with an unwritten extent
+    /// at file block 0, followed by a hole, followed by a written
+    /// extent at file block 6.
+    ///
+    /// The unwritten extent points at the physical block holding the
+    /// first data block of `/holes`, so reading it without zeroing
+    /// would return stale data. The block after it holds more data, so
+    /// reading the hole as if the extent continued would too. Returns
+    /// the filesystem, the modified inode, and the first physical block
+    /// of the written extent.
+    fn load_unwritten_extent_then_hole() -> (Ext4, Inode, FsBlockIndex) {
+        let fs = load_test_disk1();
+
+        let mut inode = fs
+            .path_to_inode(Path::new("/holes"), FollowSymlinks::All)
+            .unwrap();
+
+        let original: Vec<_> = Extents::new(fs.clone(), &inode)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert_eq!(original.len(), 2);
+        let stale_block = original[0].start_block;
+        let written_block = original[1].start_block;
+
+        inode.inline_data.copy_from_slice(&leaf_node_bytes(&[
+            (0, 32768 + 1, stale_block),
+            (6, 2, written_block),
+        ]));
+
+        (fs, inode, written_block)
+    }
+
+    /// Test that `ExtentsBlocks` yields zero for the blocks of an
+    /// unwritten extent, and that the hole after it is not mapped onto
+    /// the blocks that follow the extent on disk.
+    #[test]
+    fn test_extents_blocks_with_unwritten_extent() {
+        let (fs, inode, written_block) = load_unwritten_extent_then_hole();
+
+        let blocks: Vec<_> = ExtentsBlocks::new(fs, &inode)
+            .unwrap()
+            .map(|block_index| block_index.unwrap())
+            .collect();
+
+        assert_eq!(
+            blocks,
+            [0, 0, 0, 0, 0, 0, written_block, written_block + 1, 0, 0]
+        );
+    }
+
+    /// Test that reading a file returns zeros for an unwritten extent
+    /// and the hole after it, and the data of a written extent after
+    /// that.
+    #[test]
+    fn test_read_unwritten_extent() {
+        let (fs, inode, _) = load_unwritten_extent_then_hole();
+
+        let data = fs.read_inode_file(&inode).unwrap();
+
+        // Every block of `/holes` is filled with a single byte value,
+        // so summarize each block as that value.
+        let block_size = 1024;
+        assert_eq!(data.len(), 10 * block_size);
+        let fill_bytes: Vec<_> = data
+            .chunks(block_size)
+            .map(|block| block.iter().all(|b| *b == block[0]).then(|| block[0]))
+            .collect();
+
+        let expected = [0, 0, 0, 0, 0, 0, 0xa3, 0xa4, 0, 0].map(Some);
+        assert_eq!(fill_bytes, expected);
     }
 }

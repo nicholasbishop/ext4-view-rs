@@ -19,6 +19,12 @@ use alloc::vec::Vec;
 /// entry).
 const ENTRY_SIZE_IN_BYTES: usize = 12;
 
+/// Maximum number of blocks in an initialized extent.
+///
+/// A leaf entry with a length above this value is an unwritten extent,
+/// and the number of blocks is the length minus this value.
+const MAX_INITIALIZED_EXTENT_LEN: u16 = 1 << 15;
+
 /// Header at the start of a node in an extent tree.
 ///
 /// An extent tree is made up of nodes. Each node may be internal or
@@ -216,10 +222,20 @@ impl Extents {
             let start_block =
                 u64_from_hilo(u32::from(ee_start_hi), ee_start_low);
 
+            let is_unwritten = ee_len > MAX_INITIALIZED_EXTENT_LEN;
+            let num_blocks = if is_unwritten {
+                // OK to unwrap: `ee_len` is greater than
+                // `MAX_INITIALIZED_EXTENT_LEN`.
+                ee_len.checked_sub(MAX_INITIALIZED_EXTENT_LEN).unwrap()
+            } else {
+                ee_len
+            };
+
             return Ok(Some(Extent {
                 block_within_file: ee_block,
                 start_block,
-                num_blocks: ee_len,
+                num_blocks,
+                is_unwritten,
             }));
         } else {
             let ei_leaf_lo = read_u32le(entry, 4);
@@ -292,3 +308,93 @@ impl Extents {
 }
 
 impl_result_iter!(Extents, Extent);
+
+/// Build a leaf node the same size as the extent tree root stored in an
+/// inode, so it has room for four entries.
+///
+/// Each entry is `(block_within_file, ee_len, start_block)`.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn leaf_node_bytes(entries: &[(u32, u16, u64)]) -> Vec<u8> {
+    assert!(entries.len() <= 4);
+
+    let mut node = Vec::new();
+    // Node header: magic, number of entries, max entries, depth, padding.
+    node.extend(0xf30au16.to_le_bytes());
+    node.extend(u16::try_from(entries.len()).unwrap().to_le_bytes());
+    node.extend(4u16.to_le_bytes());
+    node.extend(0u16.to_le_bytes());
+    node.extend(0u32.to_le_bytes());
+    for &(block_within_file, ee_len, start_block) in entries {
+        let start_block = start_block.to_le_bytes();
+        node.extend(block_within_file.to_le_bytes());
+        node.extend(ee_len.to_le_bytes());
+        // High 16 bits of the start block, then the low 32 bits.
+        node.extend(&start_block[4..6]);
+        node.extend(&start_block[..4]);
+    }
+    node.resize(60, 0);
+    node
+}
+
+#[cfg(feature = "std")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::load_test_disk1;
+    use crate::{FollowSymlinks, Path};
+
+    /// Test the length and unwritten flag of leaf entries around the
+    /// boundary at 32768.
+    ///
+    /// An `ee_len` up to 32768 is an initialized extent of that many
+    /// blocks. Above 32768 the extent is unwritten, and the number of
+    /// blocks is `ee_len - 32768`.
+    #[test]
+    fn test_leaf_entry_unwritten() {
+        let fs = load_test_disk1();
+
+        let mut inode = fs
+            .path_to_inode(Path::new("/holes"), FollowSymlinks::All)
+            .unwrap();
+        inode.inline_data.copy_from_slice(&leaf_node_bytes(&[
+            (0, 1, 100),
+            (1, 32768, 200),
+            (40000, 32768 + 256, 300),
+            (80000, 65535, 400),
+        ]));
+
+        let extents: Vec<_> = Extents::new(fs, &inode)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert_eq!(
+            extents,
+            [
+                Extent {
+                    block_within_file: 0,
+                    start_block: 100,
+                    num_blocks: 1,
+                    is_unwritten: false,
+                },
+                Extent {
+                    block_within_file: 1,
+                    start_block: 200,
+                    num_blocks: 32768,
+                    is_unwritten: false,
+                },
+                Extent {
+                    block_within_file: 40000,
+                    start_block: 300,
+                    num_blocks: 256,
+                    is_unwritten: true,
+                },
+                Extent {
+                    block_within_file: 80000,
+                    start_block: 400,
+                    num_blocks: 32767,
+                    is_unwritten: true,
+                },
+            ]
+        );
+    }
+}

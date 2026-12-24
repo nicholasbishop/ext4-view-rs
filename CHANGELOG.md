@@ -3,6 +3,9 @@
 ## Unreleased
 
 * Added `FromStr` impl for `PathBuf`.
+* Fixed reading files with unwritten extents (such as those created by
+  `fallocate`). The unwritten blocks now read as zeros, and the blocks
+  after an unwritten extent are no longer mapped to the wrong data.
 
 ## 1.0.0
 
